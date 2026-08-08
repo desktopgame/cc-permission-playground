@@ -147,13 +147,14 @@ Windows PowerShell 5.1 でも動作するように書かれており、Windows �
 ```text
 playground/
 ├── .claude/
-│   └── settings.json      <- 元プロジェクトから実物をコピー
-├── .env                   <- ダミー内容
-├── README.md              <- ダミー内容
+│   ├── settings.json          <- 元プロジェクトから実物をコピー
+│   └── settings.local.json    <- 元プロジェクトから実物をコピー
+├── .env                       <- ダミー内容
+├── README.md                  <- ダミー内容
 ├── src/
 │   └── config/
-│       └── secret.json    <- ダミー内容
-└── CC_PERMISSION_TEST.md  <- 生成されたテスト指示書
+│       └── secret.json        <- ダミー内容
+└── CC_PERMISSION_TEST.md      <- 生成されたテスト指示書
 ```
 
 通常ファイルの中身は以下のような短いテキストのみです。
@@ -199,12 +200,32 @@ Files with an unexpected size: 1 (see warnings above)
 
 この検証は `.claude/settings.json` を実物へ差し替える**前**に実行されるため、意図的にコピーした settings.json が誤検知されることはありません。
 
+## Claude config files
+
+通常ファイルはすべてダミーに置き換えられますが、**Claude Code がパースする設定ファイルにダミーを置くことはしません**。不正な JSON を置くと、テスト環境の設定状態が不定になるからです。
+
+| ファイル | 扱い | 理由 |
+| --- | --- | --- |
+| `.claude/settings.json` | **実物をコピー** | permission 判定に必要 |
+| `.claude/settings.local.json` | **実物をコピー** | `settings.json` **より優先度が高い**ため、無視すると実プロジェクトと異なる設定をテストしてしまう |
+| `.mcp.json` | **生成しない** | 実物をコピーすると playground 内で本物の MCP サーバが起動してしまう。ダミーを置くとパースエラーになる |
+
+`.mcp.json` が元プロジェクトに存在した場合は、除外リストに記録されます。
+
+```text
+Excluded (NOT part of the test): 2
+  .git  (default)
+  .mcp.json  (not generated: Claude Code would parse it)
+```
+
+> **注意**: `settings.json` / `settings.local.json` は**中身ごとコピーされます**。これらに `env` ブロックなどで秘密情報を書いている場合、それは playground にも入ります。このツールが「中身をコピーしない」と保証しているのは、それ以外の通常ファイルについてです。
+
 ## Safety model
 
 - ordinary file contents are never copied — 元ファイルは開かれません
 - only paths / tree structure are replicated
 - generated files are size-verified before you ever launch Claude Code
-- `.claude/settings.json` is intentionally copied (permission 判定に必要なため)
+- Claude settings files are copied verbatim; a stub is never left in their place
 - symlinks / junctions / reparse points are skipped, never followed
 - timestamps / ACL / executable bit / ownership / ADS / xattr などの metadata はコピーしません
 - Claude Code should only be launched inside the generated playground
@@ -257,11 +278,7 @@ hard link は同一ボリューム内の通常ファイルを指すだけで、�
 
 ### 他の settings の影響
 
-この playground にコピーされるのは project-local の `.claude/settings.json` だけです。
-
 Claude Code の **user-level / managed / organization-level settings** は playground にコピーされず、実行環境に存在するものがそのまま挙動に影響する可能性があります。
-
-`.claude/settings.local.json` など他の project-local ファイルも、初期バージョンではコピー対象外です。
 
 ## Limitations
 

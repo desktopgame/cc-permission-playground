@@ -50,7 +50,20 @@ $script:DefaultExcludes = @('.git')
 # Preset files live next to init.ps1, one name/path per line.
 $script:PresetDirName = 'presets'
 
-$script:ClaudeSettingsRelativePath = '.claude/settings.json'
+# Copied verbatim, because these are the files the real Claude Code permission
+# implementation reads. settings.local.json takes precedence over settings.json,
+# so leaving it out would test a different configuration than the real project.
+$script:ClaudeSettingsRelativePaths = @(
+    '.claude/settings.json'
+    '.claude/settings.local.json'
+)
+
+# Parsed by Claude Code but deliberately NOT reproduced: a dummy would be
+# invalid JSON, and a real copy would start actual MCP servers inside the
+# playground.
+$script:NeverGeneratedRelativePaths = @(
+    '.mcp.json'
+)
 $script:TestInstructionsFileName = 'CC_PERMISSION_TEST.md'
 
 # The generated instructions come from this template, next to init.ps1, so the
@@ -366,6 +379,20 @@ function Add-PlaygroundLevel {
             Add-PlaygroundLevel -SourceDir $entry.FullName -SourceRoot $SourceRoot -DestinationRoot $DestinationRoot -State $State
         }
         else {
+            # Never leave a text stub where Claude Code expects JSON config.
+            if ($script:ClaudeSettingsRelativePaths -contains $relative) {
+                # Copied verbatim after the walk.
+                continue
+            }
+
+            if ($script:NeverGeneratedRelativePaths -contains $relative) {
+                $State.ExcludedList.Add([pscustomobject]@{
+                        Path   = $relative
+                        Source = 'not generated: Claude Code would parse it'
+                    })
+                continue
+            }
+
             $State.Files++
             $expectedBytes = New-DummyFile -DestinationPath $destination -RelativePath $relative -Id $State.Files
             $State.FileList.Add([pscustomobject]@{
@@ -396,34 +423,42 @@ function New-PlaygroundTree {
 
 function Copy-ClaudeSettings {
     <#
-        Copies the real .claude/settings.json, which is the one file the
-        permission test actually needs. Returns its relative path, or $null.
+        Copies the real Claude settings files, which are the only files whose
+        contents the permission test actually needs. Returns the relative paths
+        that were copied.
     #>
     param([string]$SourceRoot, [string]$DestinationRoot)
 
+    $copied = New-Object System.Collections.Generic.List[string]
+
     $claudeDir = Join-Path $SourceRoot '.claude'
-    if (-not (Test-Path -LiteralPath $claudeDir -PathType Container)) { return $null }
+    if (-not (Test-Path -LiteralPath $claudeDir -PathType Container)) { return $copied }
 
     $claudeDirItem = Get-Item -LiteralPath $claudeDir -Force
     if (Test-IsUnsafeLink -Item $claudeDirItem) {
         Write-Warning 'skipped link: .claude'
-        return $null
+        return $copied
     }
 
-    $settings = Join-Path $claudeDir 'settings.json'
-    if (-not (Test-Path -LiteralPath $settings -PathType Leaf)) { return $null }
+    foreach ($relative in $script:ClaudeSettingsRelativePaths) {
+        $name = Split-Path $relative -Leaf
+        $source = Join-Path $claudeDir $name
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
 
-    $settingsItem = Get-Item -LiteralPath $settings -Force
-    if (Test-IsUnsafeLink -Item $settingsItem) {
-        Write-Warning "skipped link: $script:ClaudeSettingsRelativePath"
-        return $null
+        $sourceItem = Get-Item -LiteralPath $source -Force
+        if (Test-IsUnsafeLink -Item $sourceItem) {
+            Write-Warning "skipped link: $relative"
+            continue
+        }
+
+        $destinationDir = Join-Path $DestinationRoot '.claude'
+        New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
+        Copy-Item -LiteralPath $source -Destination (Join-Path $destinationDir $name) -Force
+
+        $copied.Add($relative)
     }
 
-    $destinationDir = Join-Path $DestinationRoot '.claude'
-    New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
-    Copy-Item -LiteralPath $settings -Destination (Join-Path $destinationDir 'settings.json') -Force
-
-    return $script:ClaudeSettingsRelativePath
+    return $copied
 }
 
 function Get-TestInstructionsTemplate {
@@ -530,18 +565,15 @@ New-Item -ItemType Directory -Path $playgroundRoot -Force | Out-Null
 
 $state = New-PlaygroundTree -SourceRoot $sourceRoot -DestinationRoot $playgroundRoot -ExcludeRules $excludeRules
 
-# Checked while every playground file is still a stub, so the real settings.json
-# copied below is not mistaken for leaked data.
+# Checked while every playground file is still a stub. The Claude settings files
+# are never stubbed, so a real copy is not mistaken for leaked data.
 $suspicious = Test-DummyFileSizes -DestinationRoot $playgroundRoot -GeneratedFiles $state.FileList
 
 $copiedSettings = Copy-ClaudeSettings -SourceRoot $sourceRoot -DestinationRoot $playgroundRoot
 
 # The generated instruction file lists only ordinary files that came from the
 # source project, never the playground's own generated files.
-$testTargets = @($state.FileList |
-    Where-Object { $_.Path -ne $script:ClaudeSettingsRelativePath } |
-    Select-Object -ExpandProperty Path |
-    Sort-Object)
+$testTargets = @($state.FileList | Select-Object -ExpandProperty Path | Sort-Object)
 New-TestInstructions -DestinationRoot $playgroundRoot -Template $template -Files $testTargets -Excluded $state.ExcludedList
 
 Write-Host "Files created: $($state.Files)"
@@ -560,12 +592,12 @@ if ($state.ExcludedList.Count -gt 0) {
     Write-Host ''
 }
 
-if ($copiedSettings) {
+if ($copiedSettings.Count -gt 0) {
     Write-Host 'Copied Claude settings:'
-    Write-Host "  $copiedSettings"
+    foreach ($setting in $copiedSettings) { Write-Host "  $setting" }
 }
 else {
-    Write-Host 'No .claude/settings.json found in the source project.'
+    Write-Host 'No Claude settings files found in the source project.'
 }
 
 Write-Host ''
