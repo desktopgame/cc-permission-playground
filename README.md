@@ -75,7 +75,9 @@ No external dependencies
 
 想定環境は Windows / macOS / Linux の PowerShell 7 (`pwsh`) です。
 
-Windows PowerShell 5.1 でも動作するように書かれており、開発時の動作確認は 5.1 上で行っていますが、リンク判定などは PowerShell 7 の方が正確です。可能であれば `pwsh` を使ってください。
+Windows PowerShell 5.1 でも動作するように書かれており、Windows 上では **PowerShell 7.6 と Windows PowerShell 5.1 の両方で動作確認済み**です（生成結果はバイト単位で一致）。
+
+ただしリンク判定は PowerShell 7 の方が正確なので、可能であれば `pwsh` を使ってください。
 
 ## What gets generated
 
