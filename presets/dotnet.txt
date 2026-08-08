@@ -1,0 +1,8 @@
+# .NET
+#
+# 'packages' is root-anchored because the name is too generic to exclude at
+# every depth.
+
+bin
+obj
+/packages

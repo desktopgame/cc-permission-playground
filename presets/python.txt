@@ -1,0 +1,13 @@
+# Python
+#
+# Note that 'env' is deliberately not listed: it is a common name for ordinary
+# configuration directories that you probably do want to test.
+
+.venv
+venv
+__pycache__
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.tox
+.eggs

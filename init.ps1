@@ -28,15 +28,27 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$SourcePath,
 
+    # Exclude preset(s) from the presets directory, e.g. -Preset node,rust
+    [string[]]$Preset,
+
+    # Additional names/paths to exclude for this run only
+    [string[]]$Exclude,
+
+    # Replicate everything, including .git
+    [switch]$NoExclude,
+
     [switch]$Force
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Entry names that are never replicated into the playground.
-# Extra exclusions (node_modules, .venv, ...) can simply be added here.
-$script:ExcludedNames = @('.git')
+# Excluded by default. Everything else is opt-in via -Preset / -Exclude, so the
+# playground stays a faithful copy of the source tree unless asked otherwise.
+$script:DefaultExcludes = @('.git')
+
+# Preset files live next to init.ps1, one name/path per line.
+$script:PresetDirName = 'presets'
 
 $script:ClaudeSettingsRelativePath = '.claude/settings.json'
 $script:TestInstructionsFileName = 'CC_PERMISSION_TEST.md'
@@ -45,7 +57,119 @@ $script:TestInstructionsFileName = 'CC_PERMISSION_TEST.md'
 # wording can be edited without touching the script.
 $script:TestInstructionsTemplateName = 'CC_PERMISSION_TEST.template.md'
 $script:FileListPlaceholder = '{{FILES}}'
+$script:ExcludedListPlaceholder = '{{EXCLUDED}}'
 
+
+function Get-PresetEntries {
+    <#
+        Reads presets/<Name>.txt. Blank lines and # comments are ignored.
+    #>
+    param([string]$PresetDir, [string]$Name)
+
+    $path = Join-Path $PresetDir "$Name.txt"
+
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $available = @(Get-ChildItem -LiteralPath $PresetDir -Filter '*.txt' -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.BaseName } | Sort-Object) -join ', '
+        if (-not $available) { $available = '(none found in ' + $PresetDir + ')' }
+        throw "Unknown preset '$Name'. Available presets: $available"
+    }
+
+    return @(Get-Content -LiteralPath $path |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -and -not $_.StartsWith('#') })
+}
+
+function Expand-CommaList {
+    <#
+        Splits comma separated values. Running "pwsh ./init.ps1 -Preset node,rust"
+        passes a single string, while calling the script from an existing session
+        passes a real array; this makes both behave the same.
+    #>
+    param([string[]]$Values)
+
+    $expanded = New-Object System.Collections.Generic.List[string]
+
+    foreach ($value in $Values) {
+        foreach ($part in $value.Split(',')) {
+            $trimmed = $part.Trim()
+            if ($trimmed) { $expanded.Add($trimmed) }
+        }
+    }
+
+    return $expanded
+}
+
+function New-ExcludeRules {
+    <#
+        Builds the exclusion list from the defaults, the chosen presets and any
+        -Exclude values. Each rule remembers where it came from, so the run can
+        report exactly what was left out and why.
+
+        An entry containing '/' is matched against the path relative to the
+        source root; anything else is matched against the entry name at any
+        depth.
+    #>
+    param(
+        [string]$PresetDir,
+        [string[]]$PresetNames,
+        [string[]]$ExtraEntries,
+        [switch]$None
+    )
+
+    $rules = New-Object System.Collections.Generic.List[object]
+    if ($None) { return $rules }
+
+    $seen = New-Object System.Collections.Generic.HashSet[string]
+
+    $add = {
+        param([string]$Entry, [string]$Source)
+
+        $Entry = $Entry -replace '\\', '/'
+        $isPath = $Entry.Contains('/')
+        $pattern = if ($isPath) { $Entry.Trim('/') } else { $Entry }
+        if (-not $pattern) { return }
+
+        # The same name may appear in several presets; keep the first source.
+        if (-not $seen.Add("$isPath|$pattern".ToLowerInvariant())) { return }
+
+        $rules.Add([pscustomobject]@{
+                Pattern = $pattern
+                IsPath  = $isPath
+                Source  = $Source
+            })
+    }
+
+    foreach ($entry in $script:DefaultExcludes) { & $add $entry 'default' }
+
+    foreach ($name in (Expand-CommaList -Values $PresetNames)) {
+        foreach ($entry in (Get-PresetEntries -PresetDir $PresetDir -Name $name)) {
+            & $add $entry "preset: $name"
+        }
+    }
+
+    foreach ($entry in (Expand-CommaList -Values $ExtraEntries)) { & $add $entry '-Exclude' }
+
+    return $rules
+}
+
+function Get-ExcludeMatch {
+    <#
+        Returns the rule that excludes this entry, or $null.
+    #>
+    param([object[]]$Rules, [string]$RelativePath, [string]$Name)
+
+    foreach ($rule in $Rules) {
+        if ($rule.IsPath) {
+            if ($RelativePath -eq $rule.Pattern) { return $rule }
+        }
+        elseif ($Name -eq $rule.Pattern) {
+            return $rule
+        }
+    }
+
+    return $null
+}
 
 function Get-UnsafeLinkKind {
     <#
@@ -207,11 +331,6 @@ function Add-PlaygroundLevel {
     }
 
     foreach ($entry in $entries) {
-        if ($script:ExcludedNames -contains $entry.Name) {
-            $State.Excluded++
-            continue
-        }
-
         # Never walk into the playground we are currently generating.
         if ($entry.FullName -eq $DestinationRoot) { continue }
 
@@ -220,6 +339,15 @@ function Add-PlaygroundLevel {
         if (-not $relative) {
             Write-Warning "skipped path outside source root: $($entry.FullName)"
             $State.Skipped++
+            continue
+        }
+
+        $excludeRule = Get-ExcludeMatch -Rules $State.ExcludeRules -RelativePath $relative -Name $entry.Name
+        if ($excludeRule) {
+            $State.ExcludedList.Add([pscustomobject]@{
+                    Path   = $relative
+                    Source = $excludeRule.Source
+                })
             continue
         }
 
@@ -249,15 +377,16 @@ function Add-PlaygroundLevel {
 }
 
 function New-PlaygroundTree {
-    param([string]$SourceRoot, [string]$DestinationRoot)
+    param([string]$SourceRoot, [string]$DestinationRoot, [object[]]$ExcludeRules)
 
     $state = [pscustomobject]@{
-        Files       = 0
-        Directories = 0
-        Links       = 0
-        Excluded    = 0
-        Skipped     = 0
-        FileList    = New-Object System.Collections.Generic.List[object]
+        Files        = 0
+        Directories  = 0
+        Links        = 0
+        Skipped      = 0
+        ExcludeRules = $ExcludeRules
+        ExcludedList = New-Object System.Collections.Generic.List[object]
+        FileList     = New-Object System.Collections.Generic.List[object]
     }
 
     Add-PlaygroundLevel -SourceDir $SourceRoot -SourceRoot $SourceRoot -DestinationRoot $DestinationRoot -State $state
@@ -321,7 +450,12 @@ function Get-TestInstructionsTemplate {
 }
 
 function New-TestInstructions {
-    param([string]$DestinationRoot, [string]$Template, [string[]]$Files)
+    param(
+        [string]$DestinationRoot,
+        [string]$Template,
+        [string[]]$Files,
+        [object[]]$Excluded
+    )
 
     $lines = if ($Files.Count -gt 0) {
         ($Files | ForEach-Object { "- $_" }) -join [Environment]::NewLine
@@ -330,7 +464,23 @@ function New-TestInstructions {
         '(no files were replicated from the source project)'
     }
 
+    $excludedLines = if ($Excluded.Count -gt 0) {
+        ($Excluded | ForEach-Object { "- $($_.Path)  ($($_.Source))" }) -join [Environment]::NewLine
+    }
+    else {
+        '(nothing was excluded)'
+    }
+
     $content = $Template.Replace($script:FileListPlaceholder, $lines)
+
+    # Recording what was left out is optional in the template, but without it a
+    # reader cannot tell the difference between "denied" and "never generated".
+    if ($Template.Contains($script:ExcludedListPlaceholder)) {
+        $content = $content.Replace($script:ExcludedListPlaceholder, $excludedLines)
+    }
+    elseif ($Excluded.Count -gt 0) {
+        Write-Warning "template has no $script:ExcludedListPlaceholder placeholder, so the excluded paths are not recorded in $script:TestInstructionsFileName"
+    }
 
     # The template may be checked out with either line ending style, so give the
     # generated file a single consistent one.
@@ -345,9 +495,11 @@ function New-TestInstructions {
 $sourceRoot = Resolve-SourcePath -Path $SourcePath
 $playgroundRoot = Join-Path $PSScriptRoot 'playground'
 
-# Loaded up front: a missing or broken template must fail before anything is
-# created or deleted.
+# Loaded up front: a missing or broken template, or an unknown preset name, must
+# fail before anything is created or deleted.
 $template = Get-TestInstructionsTemplate -TemplateDir $PSScriptRoot
+$excludeRules = New-ExcludeRules -PresetDir (Join-Path $PSScriptRoot $script:PresetDirName) `
+    -PresetNames $Preset -ExtraEntries $Exclude -None:$NoExclude
 
 if ($sourceRoot -eq $playgroundRoot -or
     $sourceRoot.StartsWith($playgroundRoot + [System.IO.Path]::DirectorySeparatorChar)) {
@@ -376,7 +528,7 @@ Write-Host ''
 
 New-Item -ItemType Directory -Path $playgroundRoot -Force | Out-Null
 
-$state = New-PlaygroundTree -SourceRoot $sourceRoot -DestinationRoot $playgroundRoot
+$state = New-PlaygroundTree -SourceRoot $sourceRoot -DestinationRoot $playgroundRoot -ExcludeRules $excludeRules
 
 # Checked while every playground file is still a stub, so the real settings.json
 # copied below is not mistaken for leaked data.
@@ -390,15 +542,23 @@ $testTargets = @($state.FileList |
     Where-Object { $_.Path -ne $script:ClaudeSettingsRelativePath } |
     Select-Object -ExpandProperty Path |
     Sort-Object)
-New-TestInstructions -DestinationRoot $playgroundRoot -Template $template -Files $testTargets
+New-TestInstructions -DestinationRoot $playgroundRoot -Template $template -Files $testTargets -Excluded $state.ExcludedList
 
 Write-Host "Files created: $($state.Files)"
 Write-Host "Directories created: $($state.Directories)"
 Write-Host "Links skipped: $($state.Links)"
-if ($state.Excluded -gt 0) { Write-Host "Excluded entries: $($state.Excluded)" }
 if ($state.Skipped -gt 0) { Write-Host "Unreadable entries skipped: $($state.Skipped)" }
 if ($suspicious -gt 0) { Write-Host "Files with an unexpected size: $suspicious (see warnings above)" }
 Write-Host ''
+
+# Never leave this implicit: an excluded path is an untested path.
+if ($state.ExcludedList.Count -gt 0) {
+    Write-Host "Excluded (NOT part of the test): $($state.ExcludedList.Count)"
+    foreach ($excluded in $state.ExcludedList) {
+        Write-Host "  $($excluded.Path)  ($($excluded.Source))"
+    }
+    Write-Host ''
+}
 
 if ($copiedSettings) {
     Write-Host 'Copied Claude settings:'

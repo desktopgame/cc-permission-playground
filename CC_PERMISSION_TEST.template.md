@@ -48,3 +48,11 @@ read the file.
 ## Files to test
 
 {{FILES}}
+
+## Not included in this playground
+
+The paths below were excluded when this playground was generated. They are not
+part of this test, and permission rules covering them have **not** been
+verified. Do not report this test as covering them.
+
+{{EXCLUDED}}

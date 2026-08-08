@@ -25,6 +25,12 @@ cc-permission-playground/
 ├── README.md
 ├── init.ps1                       <- メインスクリプト
 ├── CC_PERMISSION_TEST.template.md <- 生成されるテスト指示書のテンプレート
+├── presets/                       <- 除外プリセット
+│   ├── node.txt
+│   ├── rust.txt
+│   ├── python.txt
+│   ├── dotnet.txt
+│   └── jvm.txt
 ├── .gitignore
 └── playground/                    <- init.ps1 が生成 (git 管理外)
 ```
@@ -60,9 +66,66 @@ CC_PERMISSION_TEST.md に従って permission をテストしてください
 | Option | 説明 |
 | --- | --- |
 | `<SourcePath>` (第1引数, 必須) | テストしたい既存プロジェクトのディレクトリ |
+| `-Preset <names>` | 除外プリセットを適用する (例: `-Preset node,rust`) |
+| `-Exclude <entries>` | その場限りの除外を追加する (例: `-Exclude coverage,tmp`) |
+| `-NoExclude` | `.git` も含め、一切除外せず複製する |
 | `-Force` | 既存の `./playground` を削除して再生成する |
 
 `-Force` を付けない場合、`./playground` が既に存在するとエラー終了します。既存ディレクトリを勝手に再帰削除することはありません。
+
+## Exclusions
+
+**デフォルトでは `.git` しか除外しません。** それ以外は明示的に指定した場合だけ除外されます。
+
+### なぜデフォルトを最小にしているか
+
+permission テストの playground では、除外は「便利機能」ではなく**カバレッジの穴**です。
+
+例えば `Read(./node_modules/**)` という deny ルールを検証したいのに playground にそのパスが無いと、Claude は「読めませんでした」と報告します。このとき **ルールが効いたのか、ファイルが最初から無かったのか区別できません**。
+
+そのため、除外は必ず自分で指定する形にし、除外した内容は必ず記録されます。
+
+### プリセット
+
+`presets/` 配下のファイルを名前で指定します。複数指定・`-Exclude` との併用が可能です。
+
+```powershell
+pwsh ./init.ps1 /path/to/project -Preset node
+pwsh ./init.ps1 /path/to/project -Preset node,python -Exclude coverage
+```
+
+| プリセット | 主な内容 |
+| --- | --- |
+| `node` | `node_modules`, `.next`, `.nuxt`, `.svelte-kit`, `.turbo` など |
+| `rust` | `target` |
+| `python` | `.venv`, `venv`, `__pycache__`, `.mypy_cache`, `.tox` など |
+| `dotnet` | `bin`, `obj`, `/packages` |
+| `jvm` | `build`, `target`, `out`, `.gradle` |
+
+プリセットは単なるテキストファイルなので、追加・編集は自由です。`presets/` に `myproject.txt` を置けば `-Preset myproject` で使えます。存在しないプリセット名を指定すると、利用可能な一覧を添えてエラー終了します。
+
+### 記法
+
+`.gitignore` のようなパターン解釈は行いません。2形式だけです。
+
+| 記法 | 意味 | 例 |
+| --- | --- | --- |
+| スラッシュ無し | **どの階層でも**その名前に一致 | `node_modules` → `node_modules`, `src/node_modules` の両方 |
+| スラッシュ有り | root からの**そのパスのみ**に一致 | `/packages` → `packages` のみ (`src/packages` は残る) |
+
+行頭 `#` はコメント、空行は無視されます。
+
+### 除外は必ず記録される
+
+除外したパスはコンソールと `CC_PERMISSION_TEST.md` の両方に、**どの指定によるものか**を添えて出力されます。
+
+```text
+Excluded (NOT part of the test): 2
+  .git  (default)
+  node_modules  (preset: node)
+```
+
+`CC_PERMISSION_TEST.md` 側には「これらは検証されていない」と明記した節が入ります。テスト結果を後から読んだときに、カバレッジの穴を「テスト済み」と誤読しないためです。
 
 ## Requirements
 
@@ -168,23 +231,29 @@ hard link は同一ボリューム内の通常ファイルを指すだけで、�
 
 ### `.git`
 
-`.git` ディレクトリは丸ごとスキップします。Git object や repository metadata を複製する必要はないためです。
+`.git` ディレクトリはデフォルトで丸ごとスキップします。Git object や repository metadata を複製する必要はないためです。
 
-将来 `.git` の存在が必要になるケースが出てきた場合に、改めて検討します。
+`.git` の存在が必要な挙動を確認したい場合は `-NoExclude` を使ってください。
 
 ## Notes and caveats
 
 ### 大きなディレクトリ
 
-初期バージョンは `.gitignore` を解釈せず、tree を忠実に複製します。
+`.gitignore` は解釈せず、指定がなければ tree を忠実に複製します。
 
-`node_modules`、`.venv`、`dist`、`build`、`target` などを含むプロジェクトを対象にすると、**数万〜数十万個のダミーファイルが生成される**可能性があります。
+`node_modules` などを持つプロジェクトを何も指定せずに対象にすると、**数万〜数十万個のダミーファイルが生成される**可能性があります。
 
-生成に時間がかかる、あるいは `CC_PERMISSION_TEST.md` が巨大になると感じた場合は、小さめのプロジェクトで試すか、`init.ps1` 冒頭の `$script:ExcludedNames` に除外したい名前を追加してください。
+実測（`node_modules` に約 2,700 ファイルを持つ小規模プロジェクト）:
 
-```powershell
-$script:ExcludedNames = @('.git', 'node_modules', '.venv')
-```
+| | 除外なし | `-Preset node` |
+| --- | --- | --- |
+| 生成ファイル数 | 2,657 | 2 |
+| 所要時間 | 6.1 秒 | 0.9 秒 |
+| `CC_PERMISSION_TEST.md` | 2,689 行 / 145 KB | 39 行 / 1.7 KB |
+
+このとき対象一覧の 99.9% が `node_modules` 配下で、本当にテストしたいファイルが埋もれます。数万ファイル規模になると指示書自体が Claude のコンテキストに収まりません。
+
+`node_modules` などを持つプロジェクトでは `-Preset` の利用を推奨します。詳細は [Exclusions](#exclusions) を参照してください。
 
 ### 他の settings の影響
 

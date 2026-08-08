@@ -1,0 +1,13 @@
+# Node.js / npm / yarn / pnpm
+#
+# A line without '/' matches an entry of that name at any depth.
+# A line with '/' matches that exact path relative to the source root.
+
+node_modules
+bower_components
+.next
+.nuxt
+.svelte-kit
+.turbo
+.parcel-cache
+/.yarn/cache

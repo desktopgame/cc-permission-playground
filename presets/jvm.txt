@@ -1,0 +1,9 @@
+# Java / Kotlin / Gradle / Maven
+#
+# 'build' and 'target' match at any depth, which is what multi-module Gradle
+# and Maven projects need.
+
+build
+target
+out
+.gradle

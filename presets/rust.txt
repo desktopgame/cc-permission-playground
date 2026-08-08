@@ -1,0 +1,7 @@
+# Rust / Cargo
+#
+# 'target' matches at any depth, which covers both a workspace root and
+# individual crates. If your project has an unrelated directory called
+# 'target', use '/target' instead so only the root one is excluded.
+
+target
