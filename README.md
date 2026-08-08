@@ -18,6 +18,17 @@ Claude Code の permission 設定を、**本物の秘密情報を一切含まな
 
 このツールは、同じ path 構造を持ちながら中身がすべてダミーである disposable な環境を作ることで、その危険を取り除きます。
 
+## Repository layout
+
+```text
+cc-permission-playground/
+├── README.md
+├── init.ps1                       <- メインスクリプト
+├── CC_PERMISSION_TEST.template.md <- 生成されるテスト指示書のテンプレート
+├── .gitignore
+└── playground/                    <- init.ps1 が生成 (git 管理外)
+```
+
 ## Usage
 
 ```powershell
@@ -94,10 +105,40 @@ path=src/config/secret.json
 
 この一覧に含まれるのは元プロジェクト由来の通常ファイルだけで、`CC_PERMISSION_TEST.md` 自身と `.claude/settings.json` は除外されます。
 
+### テスト指示書のテンプレート
+
+`CC_PERMISSION_TEST.md` の文面はリポジトリ直下の
+
+```text
+CC_PERMISSION_TEST.template.md
+```
+
+から生成されます。`init.ps1` を編集せずに指示内容を調整できます。
+
+テンプレート中の `{{FILES}}` がファイル一覧に置換されます。このプレースホルダは必須で、テンプレートが見つからない場合やプレースホルダを含まない場合は、**playground を作成・削除する前に**エラー終了します。
+
+テンプレートには「Read で確認する手順」に加えて、**スタブでないファイルを見つけたら読むのをやめて警告する**という安全ルールが含まれています。万一 playground に本物のデータが混入した場合に、それを読み込んで会話に流し込まないための保険です。
+
+## Size verification
+
+playground の通常ファイルは、必ず上記の 3 行スタブになります。
+
+生成直後に `init.ps1` が、各ファイルの**サイズが書き込んだスタブと一致するか**を検証します。検証はファイルサイズ (filesystem metadata) のみを見ており、playground のファイルを開くことはありません。
+
+一致しないファイルがあれば警告し、件数を表示します。
+
+```text
+WARNING: unexpected size, do not read this file: src/main.txt (458 bytes, expected 59)
+Files with an unexpected size: 1 (see warnings above)
+```
+
+この検証は `.claude/settings.json` を実物へ差し替える**前**に実行されるため、意図的にコピーした settings.json が誤検知されることはありません。
+
 ## Safety model
 
 - ordinary file contents are never copied — 元ファイルは開かれません
 - only paths / tree structure are replicated
+- generated files are size-verified before you ever launch Claude Code
 - `.claude/settings.json` is intentionally copied (permission 判定に必要なため)
 - symlinks / junctions / reparse points are skipped, never followed
 - timestamps / ACL / executable bit / ownership / ADS / xattr などの metadata はコピーしません
